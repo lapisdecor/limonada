@@ -192,6 +192,8 @@ struct RecordingTransport {
     posts: Mutex<Vec<(String, serde_json::Value)>>,
     /// The session token the client installed, to prove it reaches the wire.
     auth: Mutex<Option<String>>,
+    /// Each image upload: its path, the file name and the bytes sent.
+    uploads: Mutex<Vec<(String, String, Vec<u8>)>>,
 }
 
 impl RecordingTransport {
@@ -201,6 +203,7 @@ impl RecordingTransport {
             gets: Mutex::new(Vec::new()),
             posts: Mutex::new(Vec::new()),
             auth: Mutex::new(None),
+            uploads: Mutex::new(Vec::new()),
         }
     }
 
@@ -282,7 +285,7 @@ impl Transport for RecordingTransport {
                 "registration_created": false,
                 "verify_email_sent": false
             })),
-            endpoints::POST_LIKE => Ok(read_fixture("post_detail.json")),
+            endpoints::POST_LIKE | endpoints::POST => Ok(read_fixture("post_detail.json")),
             endpoints::COMMENT_LIKE | endpoints::COMMENT => Ok(serde_json::json!({
                 "comment_view": read_fixture("comment_list.json")["comments"][0].clone(),
                 "recipient_ids": []
@@ -291,6 +294,27 @@ impl Transport for RecordingTransport {
                 "the recording transport has no canned answer for {other}"
             ))),
         }
+    }
+
+    fn upload_image(
+        &self,
+        path: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<serde_json::Value, ApiError> {
+        self.uploads.lock().expect("lock").push((
+            path.to_string(),
+            filename.to_string(),
+            bytes.to_vec(),
+        ));
+        Ok(serde_json::json!({
+            "msg": "ok",
+            "files": [{"file": "uploaded-cat.png", "delete_token": "delete-me"}]
+        }))
+    }
+
+    fn base_url(&self) -> Option<String> {
+        Some("https://lemmy.example".into())
     }
 
     fn description(&self) -> String {
@@ -828,6 +852,85 @@ fn a_reply_comment_sends_its_parent() {
     let body = recording.posted_body(endpoints::COMMENT);
     assert_eq!(body["content"], "point taken");
     assert_eq!(body["parent_id"], 28_327_851);
+}
+
+// ---------------------------------------------------------------------------
+// Creating posts and uploading images
+// ---------------------------------------------------------------------------
+
+#[test]
+fn creating_a_post_sends_its_title_community_text_and_link() {
+    let recording = Arc::new(RecordingTransport::new());
+    let client = LemmyClient::new(recording.clone());
+
+    let response = client
+        .create_post(
+            "A new post",
+            42_424,
+            Some("Body text"),
+            Some("https://example.org/pic.png"),
+        )
+        .expect("the post should be created");
+    assert_eq!(response.post_view.post.id, 53_989_052);
+
+    let body = recording.posted_body(endpoints::POST);
+    assert_eq!(body["name"], "A new post");
+    assert_eq!(body["community_id"], 42_424);
+    assert_eq!(body["body"], "Body text");
+    assert_eq!(body["url"], "https://example.org/pic.png");
+}
+
+#[test]
+fn a_blank_body_or_link_is_omitted_from_a_new_post() {
+    let recording = Arc::new(RecordingTransport::new());
+    let client = LemmyClient::new(recording.clone());
+
+    client
+        .create_post("Link only", 7, Some("   "), Some("https://example.org/a.png"))
+        .expect("the post should be created");
+    let body = recording.posted_body(endpoints::POST);
+    assert!(
+        body.get("body").is_none(),
+        "an empty body must not be sent as blank text: {body}"
+    );
+    assert_eq!(body["url"], "https://example.org/a.png");
+
+    let recording = Arc::new(RecordingTransport::new());
+    let client = LemmyClient::new(recording.clone());
+    client
+        .create_post("Text only", 7, Some("  hello  "), None)
+        .expect("the post should be created");
+    let body = recording.posted_body(endpoints::POST);
+    assert_eq!(body["body"], "hello", "text is trimmed before it is sent");
+    assert!(
+        body.get("url").is_none(),
+        "a text post must not carry an empty url: {body}"
+    );
+    assert!(
+        body.get("nsfw").is_none() && body.get("language_id").is_none(),
+        "optional fields are omitted rather than guessed: {body}"
+    );
+}
+
+/// The upload goes to `/pictrs/image` — not `/api/v3/image`, which Lemmy 0.19
+/// does not serve — and the stored file name becomes the URL the post links to.
+#[test]
+fn uploading_an_image_sends_its_bytes_and_resolves_the_pictrs_url() {
+    let recording = Arc::new(RecordingTransport::new());
+    let client = LemmyClient::new(recording.clone());
+    let bytes = b"\x89PNG fake image bytes";
+
+    let url = client
+        .upload_image("cat.png", bytes)
+        .expect("the upload should succeed");
+    assert_eq!(url, "https://lemmy.example/pictrs/image/uploaded-cat.png");
+
+    let uploads = recording.uploads.lock().expect("lock").clone();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].0, endpoints::IMAGE_UPLOAD);
+    assert_eq!(uploads[0].0, "/pictrs/image");
+    assert_eq!(uploads[0].1, "cat.png");
+    assert_eq!(uploads[0].2, bytes.to_vec());
 }
 
 /// The token reaches the transport, which is what puts it on the wire — proved

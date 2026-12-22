@@ -7,10 +7,10 @@ running Lemmy 0.19.20.
 
 ## Scope
 
-**This version browses, searches, and — once you sign in — votes and comments.**
-It reads posts, communities and comment threads from any Lemmy instance. It
-writes exactly three things, each because you asked for it: a sign-in, a vote,
-and a comment. Creating posts is still out of scope.
+**This version browses, searches, and — once you sign in — votes, comments and
+creates posts.** It reads posts, communities and comment threads from any Lemmy
+instance. It writes only what you ask for: a sign-in, a vote, a comment, and a
+new post in the selected community.
 
 Implemented:
 
@@ -63,13 +63,23 @@ Implemented:
   thread is reloaded after posting so the comment appears where the server
   sorted it rather than spliced in at a guess. An empty draft is refused before
   it is sent.
+- **New posts** — selecting a community puts a **＋ New post** button in the
+  feed header. It opens an editor for that community with a title, Markdown
+  text and an optional image, chosen with the desktop file picker or dropped on
+  the window. The image is uploaded first, as multipart `images[]` to the
+  instance's `/pictrs/image` (Lemmy 0.19's upload route; there is no
+  `/api/v3/image` on that line), and the returned URL becomes the post's link.
+  A failed upload never creates a text-only post. A post needs a title, an
+  empty draft is refused before it is sent, and the created post opens once the
+  instance accepts it. The button appears only with a community selected, and
+  signed out it asks for a sign-in instead of sending anything.
 - **Settings** — instance URL, demo mode, theme, default sort preferences.
   Persisted to disk and restored on launch.
 - **Demo mode** — serves captured responses from `fixtures/` with no network.
   It refuses every write, sign-in included, and says so.
 
-Deliberately **not** implemented, in rough priority order: creating posts,
-inbox and notifications, multiple accounts, and a macOS package. The
+Deliberately **not** implemented, in rough priority order: inbox and
+notifications, multiple accounts, and a macOS package. The
 `Subscribed` listing needs a session, so signed out the UI says so in plain
 language rather than failing obscurely.
 
@@ -180,6 +190,17 @@ picture viewer names the format it cannot read and points at **Open in browser**
 rather than leaving the user with egui's bare warning glyph. `state::decodes` is
 the single list of what the build can show.
 
+**Pictures larger than the GPU texture limit are shrunk, not uploaded whole.**
+egui accepts only textures up to `max_texture_side` pixels per side (8192 on the
+GPU here), and `load_texture` enforces that with a `debug_assert`, while
+`egui_extras` decodes at full size. A live post thumbnail pointing at a
+9958×3174 PNG therefore panicked the whole app and closed its window. The loader
+in [`src/images.rs`](src/images.rs) reads only the header first; a picture that
+fits is declined so the normal loaders keep their animation and caches, and one
+that does not is decoded and box-shrunk off the UI thread to fit, keeping its
+original size in `source_size` for layout and the viewer. The AVIF loader applies
+the same cap through the shared `shrink_to_texture_side`.
+
 Run against captured data with no network access at all:
 
 ```bash
@@ -213,10 +234,12 @@ src/
   tree.rs            comment-thread assembly from materialised paths
   time.rs            RFC 3339 parsing and age formatting (no date dependency)
   avif.rs            the AVIF image loader (pure Rust, no C library)
+  images.rs          shrinks pictures above the GPU texture limit before upload
   api/
     transport.rs     Transport trait: HttpTransport | FixtureTransport | RefusingTransport,
                      and the session token the HTTP one carries
-    client.rs        typed Lemmy v3 methods over a Transport: the reads and the four writes
+    client.rs        typed Lemmy v3 methods over a Transport: the reads and the writes
+                     (sign-in, votes, comments, posts and image upload)
     types.rs         serde models for the wire shapes
     job.rs           worker-thread requests, so the UI never blocks
     params.rs        Sort, CommentSort and SearchType query vocabularies
@@ -262,7 +285,7 @@ its dependency tree.
 ## Verification
 
 ```bash
-cargo test                                    # 129 tests, fully offline
+cargo test                                    # 161 tests, fully offline
 cargo clippy --all-targets -- -D warnings     # clean
 cargo test --test live_smoke -- --ignored --nocapture   # hits real instances
 ```
@@ -271,9 +294,13 @@ cargo test --test live_smoke -- --ignored --nocapture   # hits real instances
   payloads, including the fields instances omit when null, the pagination
   cursor, and the `my_vote` a signed-out response leaves out entirely. A
   recording transport asserts the exact query parameters and JSON bodies sent —
-  for a search and for each of the four writes (sign-in, post vote, comment
-  vote, comment) — and one test asserts the read path issues **no writes at
-  all**, enforced rather than assumed.
+  for a search and for each write (sign-in, post vote, comment vote, comment,
+  creating a post and uploading an image) — and one test asserts the read path
+  issues **no writes at all**, enforced rather than assumed. The upload is
+  also read off a real socket in `tests/http_auth.rs`: a loopback server sees
+  `POST /pictrs/image` with the Bearer token, the multipart `images[]` field
+  and the image bytes, which is the one thing a recording transport cannot
+  show.
 - **The token really reaches the wire** (`tests/http_auth.rs`). `api_shapes.rs`
   can only show that the client hands a token to the transport; only a socket
   can show what the transport then sends. So a one-shot HTTP server on a

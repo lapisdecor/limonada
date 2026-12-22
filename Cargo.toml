@@ -65,6 +65,11 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",
 ] }
+# Native file picker for choosing a post's image. On Linux its default
+# features use xdg-desktop-portal over Wayland, so it adds no GTK3 linkage and
+# keeps the "links only libc" property of the packages; on Windows and macOS
+# it calls the platform's own dialog.
+rfd = "0.17"
 
 [profile.release]
 opt-level = 2

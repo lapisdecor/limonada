@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -28,6 +28,22 @@ pub const USER_AGENT: &str = concat!(
 pub trait Transport: Send + Sync {
     fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, ApiError>;
     fn post(&self, path: &str, body: &Value) -> Result<Value, ApiError>;
+    /// Upload one image as multipart/form-data and return the decoded answer.
+    ///
+    /// The default refuses: only a transport that talks to a real instance can
+    /// store an image, and the offline ones promise never to write.
+    fn upload_image(&self, _path: &str, _filename: &str, _bytes: &[u8]) -> Result<Value, ApiError> {
+        Err(ApiError::Refused(
+            "This transport cannot upload images.".into(),
+        ))
+    }
+    /// The instance root this transport talks to, when there is one.
+    ///
+    /// Used to turn an uploaded image's file name into the URL where the
+    /// instance serves it (`{base}/pictrs/image/{file}`).
+    fn base_url(&self) -> Option<String> {
+        None
+    }
     /// One-line description of where responses come from, for the status bar.
     fn description(&self) -> String;
     /// True when this transport never touches the network.
@@ -124,6 +140,33 @@ impl Transport for HttpTransport {
         read_response(response)
     }
 
+    /// Send one image as a one-part `multipart/form-data` body.
+    ///
+    /// Lemmy 0.19 serves uploads at `/pictrs/image`, outside `/api/v3`, and
+    /// reads the file from the literal field `images[]` — the field name
+    /// lemmy-ui and the JS client send. The multipart body is assembled here
+    /// instead of through reqwest's `multipart` feature so no extra crate is
+    /// needed and the bytes can be asserted in a loopback test. The token goes
+    /// in the same Bearer header every other write uses.
+    fn upload_image(&self, path: &str, filename: &str, bytes: &[u8]) -> Result<Value, ApiError> {
+        let boundary = multipart_boundary();
+        let body = multipart_image_body(&boundary, filename, bytes);
+        let response = self
+            .authorise(self.http.post(format!("{}{path}", self.base)))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .map_err(unreachable)?;
+        read_response(response)
+    }
+
+    fn base_url(&self) -> Option<String> {
+        Some(self.base.clone())
+    }
+
     fn description(&self) -> String {
         self.base.clone()
     }
@@ -134,6 +177,66 @@ impl Transport for HttpTransport {
 
     fn auth(&self) -> Option<String> {
         self.token.read().expect("token lock").clone()
+    }
+}
+
+/// A boundary unlikely to appear inside an image's bytes.
+fn multipart_boundary() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("----LimonadaImageBoundary{nanos:032x}")
+}
+
+/// Build the one-part multipart body for `images[]`.
+fn multipart_image_body(boundary: &str, filename: &str, bytes: &[u8]) -> Vec<u8> {
+    let filename = multipart_filename(filename);
+    let mime = image_mime(&filename);
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"images[]\"; \
+             filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Reduce a path or file name to a plain name that cannot break out of the
+/// quoted `Content-Disposition` value.
+fn multipart_filename(filename: &str) -> String {
+    let name = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    let cleaned: String = name
+        .chars()
+        .filter(|c| *c != '"' && *c != '\r' && *c != '\n' && !c.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        "image".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// The content type sent with an uploaded image, from its extension.
+fn image_mime(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    match lower.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        _ => "application/octet-stream",
     }
 }
 
@@ -235,6 +338,10 @@ impl Transport for RefusingTransport {
     }
 
     fn post(&self, _path: &str, _body: &Value) -> Result<Value, ApiError> {
+        Err(ApiError::Refused(self.reason.clone()))
+    }
+
+    fn upload_image(&self, _path: &str, _filename: &str, _bytes: &[u8]) -> Result<Value, ApiError> {
         Err(ApiError::Refused(self.reason.clone()))
     }
 
@@ -340,9 +447,18 @@ impl Transport for FixtureTransport {
         )))
     }
 
+    fn upload_image(&self, path: &str, _filename: &str, _bytes: &[u8]) -> Result<Value, ApiError> {
+        Err(ApiError::Refused(format!(
+            "Demo mode is read-only; refusing to upload an image to {path}."
+        )))
+    }
+
     fn description(&self) -> String {
         format!("demo fixtures ({})", self.dir.display())
     }
+
+    // No `base_url`: demo mode never uploads, and returning the fixture path
+    // as an instance would be misleading.
 
     fn is_offline(&self) -> bool {
         true

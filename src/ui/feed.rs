@@ -2,14 +2,33 @@
 //!
 //! Rows are rendered from an immutable borrow of the feed, and any click is
 //! recorded and applied afterwards — so rendering never mutates state mid-draw.
+//!
+//! When the feed is scoped to one community, its header offers a new-post
+//! button and the new-post editor. The editor writes a title, Markdown text and
+//! an optional image, which is uploaded to the instance before the post is
+//! created; `crate::state::NewPost` owns that flow.
+
+use std::path::PathBuf;
 
 use eframe::egui;
 
 use crate::api::ListingType;
 use crate::api::types::PostView;
 use crate::app::Limonada;
-use crate::state::CommunityScope;
+use crate::state::{CommunityScope, NewPost};
 use crate::ui::widgets;
+
+/// Clicks inside the new-post editor, applied after the frame like every other
+/// action here.
+#[derive(Default)]
+struct PostActions {
+    open: bool,
+    cancel: bool,
+    submit: bool,
+    choose_image: bool,
+    clear_image: bool,
+    dropped_image: Option<PathBuf>,
+}
 
 pub fn show(app: &mut Limonada, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -20,10 +39,12 @@ pub fn show(app: &mut Limonada, ui: &mut egui::Ui) {
     let mut sign_in_needed = false;
     let mut clear_scope = false;
     let mut scope_to: Option<CommunityScope> = None;
+    let mut post_actions = PostActions::default();
     let signed_in = app.signed_in();
 
     {
         let feed = &app.feed;
+        let new_post = &mut app.new_post;
         let now = app.now;
 
         ui.add_space(6.0);
@@ -34,6 +55,16 @@ pub fn show(app: &mut Limonada, ui: &mut egui::Ui) {
                     .weak()
                     .small(),
             );
+            // Only a community can receive a new post, so the button exists
+            // only while one is selected.
+            if feed.scope.is_some()
+                && ui
+                    .button("＋ New post")
+                    .on_hover_text("Create a post in this community")
+                    .clicked()
+            {
+                post_actions.open = true;
+            }
             if feed.is_busy() {
                 ui.spinner();
             }
@@ -48,6 +79,11 @@ pub fn show(app: &mut Limonada, ui: &mut egui::Ui) {
             });
         });
         ui.add_space(4.0);
+
+        if new_post.is_open() {
+            render_new_post(ui, new_post, signed_in, &mut post_actions);
+            ui.add_space(6.0);
+        }
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -139,6 +175,30 @@ pub fn show(app: &mut Limonada, ui: &mut egui::Ui) {
             });
     }
 
+    if post_actions.open && let Some(scope) = app.feed.scope.clone() {
+        if signed_in {
+            app.new_post.open(&scope);
+        } else {
+            app.status = Some(crate::app::Status::info("Sign in to create a post."));
+            app.auth_open = true;
+        }
+    }
+    if post_actions.cancel {
+        app.new_post.close();
+    }
+    if post_actions.clear_image {
+        app.new_post.clear_image();
+    }
+    if post_actions.choose_image && let Some(path) = pick_image_file() {
+        app.new_post.set_image(path);
+    }
+    if let Some(path) = post_actions.dropped_image {
+        app.new_post.set_image(path);
+    }
+    if post_actions.submit {
+        app.new_post.submit(&ctx, &app.client);
+    }
+
     if clear_scope {
         app.set_scope(&ctx, None);
     }
@@ -162,6 +222,122 @@ pub fn show(app: &mut Limonada, ui: &mut egui::Ui) {
     } else if let Some(post) = clicked {
         app.open_post(&ctx, post.post.id, Some(post));
     }
+}
+
+/// The new-post editor: title, text and an optional image for this community.
+fn render_new_post(
+    ui: &mut egui::Ui,
+    new_post: &mut NewPost,
+    signed_in: bool,
+    actions: &mut PostActions,
+) {
+    let Some(scope) = new_post.community.as_ref() else {
+        return;
+    };
+    let community = scope.name.clone();
+    let busy = new_post.is_busy();
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("New post in !{community}")).strong());
+            if busy {
+                ui.spinner();
+            }
+        });
+        if !signed_in {
+            ui.label(egui::RichText::new("Sign in to post.").weak().small());
+        }
+
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut new_post.title)
+                .hint_text("Title")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut new_post.body)
+                .hint_text("Text (Markdown supported)…")
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("🖼 Choose image…")
+                .on_hover_text("Attach one image to this post")
+                .clicked()
+            {
+                actions.choose_image = true;
+            }
+            let image_name = new_post
+                .image
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned());
+            match image_name {
+                Some(name) => {
+                    ui.label(egui::RichText::new(name).weak().small());
+                    if ui.small_button("Remove image").clicked() {
+                        actions.clear_image = true;
+                    }
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new("optional — or drop an image file here")
+                            .weak()
+                            .small(),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let can_post = signed_in && !busy && !new_post.title.trim().is_empty();
+            if ui.add_enabled(can_post, egui::Button::new("Post")).clicked() {
+                actions.submit = true;
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
+                actions.cancel = true;
+            }
+            if busy {
+                ui.label(egui::RichText::new("posting…").weak().small());
+            }
+        });
+
+        if let Some(message) = new_post.phase.error() {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(message)
+                    .small()
+                    .color(egui::Color32::from_rgb(220, 80, 80)),
+            );
+        }
+    });
+
+    // Dropping an image file anywhere on the window while the editor is open
+    // is the second way to choose one — no file picker needed.
+    let dropped: Option<PathBuf> = ui
+        .ctx()
+        .input(|input| input.raw.dropped_files.first().map(|file| file.path().to_path_buf()));
+    if dropped.is_some() {
+        actions.dropped_image = dropped;
+    }
+}
+
+/// Ask the desktop for an image file.
+///
+/// Called after the frame that saw the click, so the blocking dialog never
+/// runs mid-draw. Under rfd's default features this is the platform's own
+/// dialog (xdg-desktop-portal on Linux), not a GTK dependency.
+fn pick_image_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Choose an image for the post")
+        .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "avif"])
+        .pick_file()
 }
 
 /// A hint explaining the one listing scope that needs a session.

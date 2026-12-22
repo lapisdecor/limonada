@@ -11,11 +11,12 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use limonada::api::{ApiError, HttpTransport, Transport};
+use limonada::api::{ApiError, HttpTransport, LemmyClient, Transport};
 
 /// Start a one-shot server that answers the next request with `status` and
 /// `body`, and reports the request head (request line plus headers) back.
@@ -176,4 +177,89 @@ fn a_401_is_reported_as_unauthorized() {
         ),
         other => panic!("expected Unauthorized, got {other:?}"),
     }
+}
+
+/// The image upload really puts the token, the multipart envelope and the image
+/// bytes on the wire, and the stored file name becomes a pictrs URL.
+///
+/// No amount of client-side testing can show the multipart body `HttpTransport`
+/// builds is accepted shape; a loopback server reads the exact bytes instead.
+#[test]
+fn uploading_an_image_sends_multipart_bytes_and_the_bearer_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    let address = listener.local_addr().expect("local address");
+    let (tx, rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept one connection");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone the stream"));
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let length = head
+            .lines()
+            .filter_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(str::to_string)
+            })
+            .next()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        let _ = reader.read_exact(&mut body);
+
+        let answer = r#"{"msg":"ok","files":[{"file":"x.png","delete_token":"t"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        let _ = tx.send((head, String::from_utf8_lossy(&body).into_owned()));
+    });
+
+    let base = format!("http://{address}");
+    let transport = HttpTransport::new(&base).expect("a loopback transport");
+    transport.set_auth(Some("a-session-token".into()));
+    let client = LemmyClient::new(Arc::new(transport));
+
+    let url = client
+        .upload_image("cat.png", b"PNGDATA")
+        .expect("the upload should be answered");
+    assert_eq!(url, format!("{base}/pictrs/image/x.png"));
+
+    let (head, body) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the server should have seen a request");
+    assert!(
+        head.starts_with("POST /pictrs/image "),
+        "unexpected request line: {head:?}"
+    );
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("authorization: bearer a-session-token"),
+        "the upload must be authenticated; the request was: {head:?}"
+    );
+    assert!(
+        lower.contains("content-type: multipart/form-data; boundary="),
+        "the upload must be multipart: {head:?}"
+    );
+    assert!(
+        body.contains("name=\"images[]\"; filename=\"cat.png\""),
+        "pict-rs expects the file under images[]: {body:?}"
+    );
+    assert!(body.contains("Content-Type: image/png"));
+    assert!(
+        body.contains("PNGDATA"),
+        "the image bytes must be in the body"
+    );
 }

@@ -19,8 +19,9 @@ use crate::api::{
     Transport,
 };
 use crate::state::{
-    Auth, COMMUNITY_PAGE_SIZE, Communities, CommunityScope, Detail, Feed, Search, Session, Settings,
-    SiteState, Voted, Viewer, Votes, config_path, diagnostics_enabled, env_flag, fixtures_dir,
+    Auth, COMMUNITY_PAGE_SIZE, Communities, CommunityScope, Detail, Feed, NewPost, Search, Session,
+    Settings, SiteState, Voted, Viewer, Votes, config_path, diagnostics_enabled, env_flag,
+    fixtures_dir,
 };
 use crate::time;
 use crate::ui;
@@ -69,6 +70,8 @@ pub struct Limonada {
     pub detail: Option<Detail>,
     /// The search screen's query, results and request.
     pub search: Search,
+    /// The new-post editor for the community the feed is scoped to.
+    pub new_post: NewPost,
     /// The sign-in form and its request. Empty of any password while idle.
     pub auth: Auth,
     /// The one in-flight vote.
@@ -92,11 +95,16 @@ impl Limonada {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Required for post thumbnails and images inside Markdown bodies.
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        // After egui_extras on purpose: egui asks the most recently added loader
-        // first, and AVIF is this one's to decode — egui_extras' `image`-crate
-        // loader has no AVIF decoder and would fail on it. That loader decides by
-        // the bytes, not the extension, because a transcoding image proxy serves
-        // AVIF under a `.jpeg` or extensionless URL.
+        // After egui_extras: egui asks the most recently added loader first.
+        // This one only steps in when a still picture is larger than the GPU's
+        // texture limit, shrinking it instead of letting egui panic on upload
+        // (a live 9958x3174 PNG did exactly that).
+        crate::images::install(&cc.egui_ctx);
+        // Last, and after egui_extras on purpose: AVIF is this one's to decode —
+        // egui_extras' `image`-crate loader has no AVIF decoder and would fail on
+        // it. That loader decides by the bytes, not the extension, because a
+        // transcoding image proxy serves AVIF under a `.jpeg` or extensionless
+        // URL.
         crate::avif::install(&cc.egui_ctx);
 
         let settings = Settings::load(config_path().as_deref());
@@ -144,6 +152,7 @@ impl Limonada {
             communities: Communities::default(),
             detail: None,
             search: Search::new(),
+            new_post: NewPost::default(),
             auth: Auth::default(),
             votes: Votes::default(),
             image: None,
@@ -192,6 +201,7 @@ impl Limonada {
         self.feed = Feed::new(self.settings.sort, self.settings.listing);
         self.communities = Communities::default();
         self.detail = None;
+        self.new_post = NewPost::default();
         self.search.clear_results();
         self.search.listing = ListingType::All;
         self.auth.reset();
@@ -278,6 +288,31 @@ impl Limonada {
         };
         if let Some(message) = posted {
             self.status = Some(Status::info(message));
+        }
+
+        // A created post opens as soon as the instance accepts it, and the
+        // scoped feed reloads behind it so going back shows the new row.
+        if let Some(result) = self.new_post.poll() {
+            match result {
+                Ok(post) => {
+                    let post_id = post.post.id;
+                    self.status = Some(Status::info(format!(
+                        "Post created in !{}.",
+                        post.community.name
+                    )));
+                    self.feed.refresh(ctx, &self.client);
+                    self.open_post(ctx, post_id, Some(post));
+                }
+                Err(ApiError::Unauthorized { .. }) => {
+                    self.client.set_token(None);
+                    self.settings.session = None;
+                    self.status = Some(Status::error(
+                        "Your session is no longer accepted — sign in again.",
+                    ));
+                }
+                // Other failures are already shown in the editor.
+                Err(_) => {}
+            }
         }
 
         if let Some(theme) = self.auth.poll() {
@@ -475,6 +510,13 @@ impl Limonada {
 
     /// Scope the feed to one community, or clear the scope with `None`.
     pub fn set_scope(&mut self, ctx: &egui::Context, scope: Option<CommunityScope>) {
+        // A draft belongs to the community it was started in, so changing the
+        // selected community closes the editor rather than retargeting it.
+        if self.feed.scope.as_ref().map(|current| current.id)
+            != scope.as_ref().map(|selected| selected.id)
+        {
+            self.new_post.close();
+        }
         self.feed.scope = scope;
         // A search's narrowing belongs to that search, so changing which
         // community the feed shows never re-scopes one silently.

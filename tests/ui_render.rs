@@ -70,6 +70,8 @@ fn read_fixture(name: &str) -> serde_json::Value {
 struct StubTransport {
     fixtures: FixtureTransport,
     writes: Mutex<Vec<(String, serde_json::Value)>>,
+    /// Each upload: file name and bytes, to prove the image reached the wire.
+    uploads: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl StubTransport {
@@ -77,11 +79,16 @@ impl StubTransport {
         Self {
             fixtures: FixtureTransport::new(fixtures_dir()),
             writes: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
         }
     }
 
     fn writes(&self) -> Vec<(String, serde_json::Value)> {
         self.writes.lock().expect("lock").clone()
+    }
+
+    fn uploads(&self) -> Vec<(String, Vec<u8>)> {
+        self.uploads.lock().expect("lock").clone()
     }
 
     /// The body sent to `path`, if any.
@@ -136,8 +143,29 @@ impl Transport for StubTransport {
                 "comment_view": read_fixture("comment_list.json")["comments"][0].clone(),
                 "recipient_ids": []
             })),
+            "/api/v3/post" => Ok(read_fixture("post_detail.json")),
             other => Err(ApiError::Refused(format!("the stub has no answer for {other}"))),
         }
+    }
+
+    fn upload_image(
+        &self,
+        _path: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<serde_json::Value, ApiError> {
+        self.uploads
+            .lock()
+            .expect("lock")
+            .push((filename.to_string(), bytes.to_vec()));
+        Ok(serde_json::json!({
+            "msg": "ok",
+            "files": [{"file": "uploaded.png", "delete_token": "t"}]
+        }))
+    }
+
+    fn base_url(&self) -> Option<String> {
+        Some(TEST_INSTANCE.into())
     }
 
     fn description(&self) -> String {
@@ -1602,6 +1630,166 @@ fn replying_to_a_comment_targets_that_comment() {
     let body = stub.write_to("/api/v3/comment").expect("a comment write");
     assert_eq!(body["content"], "point taken");
     assert_eq!(body["parent_id"], root_id);
+}
+
+// ---------------------------------------------------------------------------
+// Creating posts
+// ---------------------------------------------------------------------------
+
+/// The new-post button belongs to a selected community: the full instance feed
+/// has no single community to post into, so it offers no button.
+#[test]
+fn the_new_post_button_appears_only_for_a_selected_community() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let (mut app, _stub) = app_with_writes(true);
+
+    let unscoped = accessibility_text(&mut app, &ctx, 1280.0, 820.0);
+    assert!(
+        !unscoped.contains("＋ New post"),
+        "an unscoped feed must not offer a new-post button: {unscoped:?}"
+    );
+
+    app.set_scope(
+        &ctx,
+        Some(CommunityScope {
+            id: 4_242,
+            name: "quietplace".into(),
+        }),
+    );
+    let scoped = accessibility_text(&mut app, &ctx, 1280.0, 820.0);
+    assert!(
+        scoped.contains("＋ New post"),
+        "a selected community should offer the new-post button: {scoped:?}"
+    );
+    assert!(
+        !scoped.contains("New post in !quietplace"),
+        "the editor stays closed until the button is clicked"
+    );
+}
+
+/// The whole flow through the real widgets: click the button, fill title and
+/// text, attach an image, click Post. The image must be uploaded first and the
+/// post must carry its returned URL together with the text and community.
+#[test]
+fn a_selected_community_lets_the_user_post_text_and_an_image() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let (mut app, stub) = app_with_writes(true);
+    app.sidebar_open = false;
+
+    let scope = CommunityScope {
+        id: 932_825,
+        name: "onehundredninetysix".into(),
+    };
+    app.set_scope(&ctx, Some(scope.clone()));
+
+    run_frame(&mut app, &ctx, vec![]);
+    let frame = run_frame(&mut app, &ctx, vec![]);
+    let button = announced_rect(&frame, "＋ New post")
+        .expect("a selected community should show the new-post button");
+    let (press, release) = click_at(button.center());
+    run_frame(&mut app, &ctx, press);
+    run_frame(&mut app, &ctx, release);
+
+    assert!(app.new_post.is_open(), "the button should open the editor");
+    let text = accessibility_text(&mut app, &ctx, 1280.0, 820.0);
+    assert!(
+        text.contains("New post in !onehundredninetysix"),
+        "the editor should name the community it posts to: {text:?}"
+    );
+
+    app.new_post.title = "A post with a picture".into();
+    app.new_post.body = "Some text in Markdown".into();
+    let image_path =
+        std::env::temp_dir().join(format!("limonada-new-post-test-{}.png", std::process::id()));
+    std::fs::write(&image_path, b"fake png bytes").expect("write the test image");
+    app.new_post.set_image(image_path.clone());
+
+    run_frame(&mut app, &ctx, vec![]);
+    let frame = run_frame(&mut app, &ctx, vec![]);
+    let post = announced_rect(&frame, "Post").expect("the editor should offer Post");
+    let (press, release) = click_at(post.center());
+    run_frame(&mut app, &ctx, press);
+    run_frame(&mut app, &ctx, release);
+
+    render_until(&mut app, &ctx, |app| {
+        !app.new_post.is_open() && app.detail.is_some()
+    });
+    let _ = std::fs::remove_file(&image_path);
+
+    let uploads = stub.uploads();
+    assert_eq!(uploads.len(), 1, "the chosen image should be uploaded once");
+    assert_eq!(uploads[0].1, b"fake png bytes");
+    assert!(
+        uploads[0].0.ends_with(".png"),
+        "the uploaded file should keep its name: {:?}",
+        uploads[0].0
+    );
+
+    let body = stub
+        .write_to("/api/v3/post")
+        .expect("the post should be sent to create_post's endpoint");
+    assert_eq!(body["name"], "A post with a picture");
+    assert_eq!(body["community_id"], scope.id);
+    assert_eq!(body["body"], "Some text in Markdown");
+    assert_eq!(
+        body["url"],
+        format!("{TEST_INSTANCE}/pictrs/image/uploaded.png"),
+        "the post should link to the uploaded image"
+    );
+    assert_eq!(
+        app.view,
+        View::Post,
+        "the created post should open once the instance accepts it"
+    );
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("Post created")),
+        "the status bar should confirm it; status was {:?}",
+        app.status
+    );
+}
+
+#[test]
+fn posting_signed_out_asks_to_sign_in_and_sends_nothing() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let (mut app, stub) = app_with_writes(false);
+    app.sidebar_open = false;
+    app.set_scope(
+        &ctx,
+        Some(CommunityScope {
+            id: 7,
+            name: "technology".into(),
+        }),
+    );
+
+    run_frame(&mut app, &ctx, vec![]);
+    let frame = run_frame(&mut app, &ctx, vec![]);
+    let button = announced_rect(&frame, "＋ New post").expect("the new-post button");
+    let (press, release) = click_at(button.center());
+    run_frame(&mut app, &ctx, press);
+    run_frame(&mut app, &ctx, release);
+
+    assert!(
+        !app.new_post.is_open(),
+        "no editor should open while signed out"
+    );
+    assert!(
+        stub.writes().is_empty(),
+        "a signed-out post must never be sent: {:?}",
+        stub.writes()
+    );
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("Sign in")),
+        "the user should be told why; status was {:?}",
+        app.status
+    );
+    assert!(app.auth_open, "the sign-in panel should open to help");
 }
 
 /// An empty draft is refused before it is sent: the instance would reject it,

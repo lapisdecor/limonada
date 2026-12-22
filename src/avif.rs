@@ -165,10 +165,20 @@ impl ImageLoader for AvifLoader {
                     return Err(LoadError::NotSupported);
                 }
                 let size = size_of(&bytes);
+                // A decoded AVIF goes straight to egui as a texture, which
+                // panics when a side exceeds the GPU limit; shrink it here for
+                // the same reason `crate::images` shrinks raster pictures.
+                let max_side = ctx.input(|input| input.max_texture_side).max(1);
                 self.cache
                     .lock()
                     .insert(uri.to_owned(), Entry::Decoding { size });
-                spawn_decode(Arc::clone(&self.cache), ctx.clone(), uri.to_owned(), bytes);
+                spawn_decode(
+                    Arc::clone(&self.cache),
+                    ctx.clone(),
+                    uri.to_owned(),
+                    bytes,
+                    max_side,
+                );
                 Ok(ImagePoll::Pending { size })
             }
             // Still downloading. Not cached: there is nothing to remember yet,
@@ -213,12 +223,20 @@ impl ImageLoader for AvifLoader {
 /// A 440x536 AVIF measured ~150 ms, and a full-size one is far larger, so
 /// decoding inline would drop frames. egui's loaders are polled every frame, so
 /// the result is simply left in the cache for the next poll.
-fn spawn_decode(cache: Arc<Mutex<HashMap<String, Entry>>>, ctx: Context, uri: String, bytes: Bytes) {
+fn spawn_decode(
+    cache: Arc<Mutex<HashMap<String, Entry>>>,
+    ctx: Context,
+    uri: String,
+    bytes: Bytes,
+    max_side: usize,
+) {
     let (thread_cache, thread_uri) = (Arc::clone(&cache), uri.clone());
     let spawned = std::thread::Builder::new()
         .name("limonada-avif".to_owned())
         .spawn(move || {
-            let decoded = decode(&bytes).map(Arc::new);
+            let decoded = decode(&bytes)
+                .map(|image| crate::images::shrink_to_texture_side(image, max_side))
+                .map(Arc::new);
             let mut cache = thread_cache.lock();
             // `forget_image` may have dropped this entry while the decode ran, in
             // which case the result is unwanted and must not resurrect it.
@@ -349,6 +367,21 @@ mod tests {
         ));
     }
 
+    /// A decoded AVIF larger than the texture limit is shrunk before upload,
+    /// where egui's `debug_assert` would otherwise panic (the same crash class
+    /// as the oversized PNG).
+    #[test]
+    fn an_avif_larger_than_the_texture_limit_is_shrunk() {
+        let decoded = decode(REAL_AVIF).expect("the captured AVIF should decode");
+        let shrunk = crate::images::shrink_to_texture_side(decoded, 512);
+        assert_eq!(shrunk.size, [420, 512], "536x440 fits a 512 side as 420x512");
+        assert_eq!(
+            shrunk.source_size,
+            egui::vec2(440.0, 536.0),
+            "the original size is kept for display"
+        );
+    }
+
     /// Drive frames until the loader reports the texture, as the UI does each
     /// frame while a picture is on its way.
     fn poll_texture(ctx: &Context, uri: &str) -> Option<egui::Vec2> {
@@ -377,4 +410,5 @@ mod tests {
         }
         None
     }
+
 }

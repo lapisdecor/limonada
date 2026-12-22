@@ -437,6 +437,32 @@ pub struct PersonView {
     pub is_admin: bool,
 }
 
+/// One file stored by an image upload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct UploadedImageFile {
+    /// The stored file's name; the instance serves it at `/pictrs/image/{file}`.
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub delete_token: Option<String>,
+}
+
+/// The answer to `POST /pictrs/image`, Lemmy 0.19's upload endpoint.
+///
+/// Captured from pict-rs's documented answer: `msg` is `"ok"` on success,
+/// `files` lists what was stored, and later servers add a ready-made `url`.
+/// Everything is defaulted so a shape without files arrives as an empty answer
+/// the client reports in words (`msg`) rather than as a decode failure.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct UploadImageResponse {
+    #[serde(default)]
+    pub msg: Option<String>,
+    #[serde(default)]
+    pub files: Vec<UploadedImageFile>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
 /// A successful sign-in.
 ///
 /// `jwt` is the session token; the two booleans describe the registration flow

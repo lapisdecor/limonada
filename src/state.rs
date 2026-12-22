@@ -15,7 +15,7 @@ use crate::api::job::{Request, spawn};
 use crate::api::types::{
     CommentResponse, CommentView, CommunityView, GetPostResponse, GetSiteResponse,
     ListCommentsResponse, ListCommunitiesResponse, ListPostsResponse, LoginResponse, PersonView,
-    PostView, SearchResponse,
+    PostResponse, PostView, SearchResponse,
 };
 use crate::api::{
     ApiError, CommentSort, DEFAULT_PAGE_SIZE, LemmyClient, ListingType, MAX_PAGE_SIZE, SearchType,
@@ -648,6 +648,152 @@ impl Detail {
             .iter()
             .map(|root| 1 + root.descendant_count())
             .sum()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// New posts
+// ---------------------------------------------------------------------------
+
+/// The new-post editor for the community the feed is scoped to.
+///
+/// Submitting runs as one worker task: upload the chosen image first, then
+/// create the post with the returned URL as its link. Doing both in one task
+/// means a failed upload never creates a post without its picture, and the
+/// editor reports the one error that stopped it.
+#[derive(Default)]
+pub struct NewPost {
+    /// The community being posted to; `None` when the editor is closed.
+    pub community: Option<CommunityScope>,
+    pub title: String,
+    pub body: String,
+    /// The image chosen for the post, as a path on this machine. Read at
+    /// submit time rather than when picked, so choosing a file never blocks a
+    /// frame on disk I/O.
+    pub image: Option<PathBuf>,
+    pub phase: Phase,
+    request: Option<Request<PostResponse>>,
+}
+
+impl NewPost {
+    /// Whether the editor is showing.
+    pub fn is_open(&self) -> bool {
+        self.community.is_some()
+    }
+
+    /// Whether a post is being uploaded and created.
+    pub fn is_busy(&self) -> bool {
+        self.request.is_some()
+    }
+
+    /// Open the editor for `scope`. A draft already open for the same
+    /// community is kept; switching to another community starts afresh,
+    /// because a post belongs to exactly one community.
+    pub fn open(&mut self, scope: &CommunityScope) {
+        if self.community.as_ref().map(|current| current.id) == Some(scope.id) {
+            if self.phase.error().is_some() {
+                self.phase = Phase::Idle;
+            }
+            return;
+        }
+        *self = Self::default();
+        self.community = Some(scope.clone());
+    }
+
+    /// Close the editor and discard the draft.
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Choose an image file. A file whose name is not one of the picture
+    /// formats the upload endpoint accepts is refused before anything is sent.
+    pub fn set_image(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let extension = name
+            .rsplit_once('.')
+            .map(|(_, extension)| extension.to_ascii_lowercase());
+        let accepted = matches!(
+            extension.as_deref(),
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "avif")
+        );
+        if !accepted {
+            self.phase = Phase::Failed(format!(
+                "{name:?} is not an image file (expected PNG, JPEG, GIF, WebP or AVIF)."
+            ));
+            return;
+        }
+        self.image = Some(path);
+        if self.phase.error().is_some() {
+            self.phase = Phase::Idle;
+        }
+    }
+
+    /// Remove the chosen image from the draft.
+    pub fn clear_image(&mut self) {
+        self.image = None;
+    }
+
+    /// Send the draft: upload the image, if any, then create the post.
+    pub fn submit(&mut self, ctx: &Context, client: &LemmyClient) {
+        if self.request.is_some() {
+            return;
+        }
+        let Some(scope) = self.community.clone() else {
+            return;
+        };
+        let title = self.title.trim().to_string();
+        if title.is_empty() {
+            self.phase = Phase::Failed("A post needs a title.".into());
+            return;
+        }
+        let body = self.body.trim().to_string();
+        let image = self.image.clone();
+        let client = client.clone();
+        self.phase = Phase::Loading;
+        self.request = Some(spawn(ctx.clone(), move || {
+            let image_url = match image {
+                Some(path) => {
+                    let bytes = std::fs::read(&path).map_err(|e| {
+                        ApiError::Refused(format!("Could not read {}: {e}", path.display()))
+                    })?;
+                    let filename = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "image".to_string());
+                    Some(client.upload_image(&filename, &bytes)?)
+                }
+                None => None,
+            };
+            let body = (!body.is_empty()).then_some(body.as_str());
+            client.create_post(&title, scope.id, body, image_url.as_deref())
+        }));
+    }
+
+    /// Apply a finished submit. A created post is returned so the app can open
+    /// it; a failure stays in `phase` for the editor to show and is returned
+    /// too, so an expired session can be handled like any other write.
+    pub fn poll(&mut self) -> Option<Result<PostView, ApiError>> {
+        let result = self.request.as_ref()?.poll()?;
+        self.request = None;
+        match result {
+            Ok(response) => {
+                if diagnostics_enabled() {
+                    eprintln!(
+                        "limonada: created post {} in !{}",
+                        response.post_view.post.id, response.post_view.community.name
+                    );
+                }
+                self.close();
+                Some(Ok(response.post_view))
+            }
+            Err(err) => {
+                self.phase = Phase::Failed(err.to_string());
+                Some(Err(err))
+            }
+        }
     }
 }
 

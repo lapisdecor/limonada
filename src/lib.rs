@@ -10,6 +10,7 @@
 pub mod api;
 pub mod app;
 pub mod avif;
+pub mod images;
 pub mod state;
 pub mod time;
 pub mod tree;

@@ -181,6 +181,10 @@ Two measurements shape `build-snap.sh`:
   to be `lxd init`-ed once and the invoking user in the `lxd` group;
   `SNAP_PROVIDER=destructive` builds on the host for a machine where those snaps
   are already present.
+- **The host firewall can block the container's IPv4 network.** When that
+  happens, `make snap` stops at `Timed out waiting for networking to be ready.`
+  In the container, DNS over IPv6 still works. The fix on the host is to
+  disconnect the firewall before building the snap.
 
 The script also refuses to run when `snap/snapcraft.yaml`'s `version` and
 `Cargo.toml`'s disagree: a snap's metadata is written before any part is built,

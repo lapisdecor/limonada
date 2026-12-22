@@ -3,11 +3,11 @@
 //! Every method is blocking and returns a decoded model. The UI never calls
 //! these directly on its own thread — see [`super::job::spawn`].
 //!
-//! Reads are anonymous; the four writes this client exposes — `login`,
-//! `like_post`, `like_comment` and `create_comment` — all require a session, so
-//! the read path and the write path stay visibly separate. `tests/api_shapes.rs`
-//! asserts that browsing issues no POST at all, and that each write puts the
-//! documented body on the wire.
+//! Reads are anonymous; every write this client exposes — `login`,
+//! `like_post`, `like_comment`, `create_comment`, `create_post` and
+//! `upload_image` — requires a session, so the read path and the write path
+//! stay visibly separate. `tests/api_shapes.rs` asserts that browsing issues no
+//! POST at all, and that each write puts the documented body on the wire.
 
 use std::sync::Arc;
 
@@ -20,14 +20,19 @@ use super::transport::Transport;
 use super::types::{
     CommentResponse, GetPostResponse, GetSiteResponse, ListCommentsResponse,
     ListCommunitiesResponse, ListPostsResponse, LoginResponse, PostResponse, SearchResponse,
-    SuccessResponse,
+    SuccessResponse, UploadImageResponse,
 };
 
 /// API paths, defined once so tests can assert on them.
 pub mod endpoints {
     pub const SITE: &str = "/api/v3/site";
     pub const POST_LIST: &str = "/api/v3/post/list";
+    /// A single post: GET reads it, POST creates one (`CreatePost`).
     pub const POST: &str = "/api/v3/post";
+    /// Image upload, outside `/api/v3` on purpose: Lemmy 0.19 forwards
+    /// `POST /pictrs/image` to pict-rs, and there is no `/api/v3/image` route on
+    /// that line. The multipart field is `images[]`.
+    pub const IMAGE_UPLOAD: &str = "/pictrs/image";
     pub const COMMENT_LIST: &str = "/api/v3/comment/list";
     pub const COMMUNITY_LIST: &str = "/api/v3/community/list";
     pub const SEARCH: &str = "/api/v3/search";
@@ -313,6 +318,46 @@ impl LemmyClient {
         decode(endpoints::COMMENT_LIKE, value)
     }
 
+    /// Create a post in a community.
+    ///
+    /// `name` is the required title, `body` the optional Markdown text and
+    /// `url` the optional link — which is also how an image post is made, by
+    /// passing the uploaded image's URL. Lemmy allows both text and a link on
+    /// the same post; blank values are omitted rather than sent as `""`.
+    pub fn create_post(
+        &self,
+        name: &str,
+        community_id: i64,
+        body: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<PostResponse, ApiError> {
+        let mut payload = serde_json::json!({
+            "name": name,
+            "community_id": community_id,
+        });
+        if let Some(body) = body.map(str::trim).filter(|body| !body.is_empty()) {
+            payload["body"] = Value::String(body.to_string());
+        }
+        if let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) {
+            payload["url"] = Value::String(url.to_string());
+        }
+        let value = self.transport.post(endpoints::POST, &payload)?;
+        decode(endpoints::POST, value)
+    }
+
+    /// Upload one image and return the URL where the instance serves it.
+    ///
+    /// Lemmy 0.19 answers with the stored file's name (`files[].file`), which
+    /// the instance serves at `/pictrs/image/{file}`; a newer server's ready
+    /// made `url` is honoured directly when present.
+    pub fn upload_image(&self, filename: &str, bytes: &[u8]) -> Result<String, ApiError> {
+        let value = self
+            .transport
+            .upload_image(endpoints::IMAGE_UPLOAD, filename, bytes)?;
+        let response: UploadImageResponse = decode(endpoints::IMAGE_UPLOAD, value)?;
+        uploaded_image_url(&response, self.transport.base_url().as_deref())
+    }
+
     /// Post a comment, either at the top of a thread or as a reply.
     pub fn create_comment(
         &self,
@@ -332,6 +377,57 @@ impl LemmyClient {
     }
 }
 
+/// Resolve an upload answer to an absolute image URL.
+fn uploaded_image_url(
+    response: &UploadImageResponse,
+    base: Option<&str>,
+) -> Result<String, ApiError> {
+    if let Some(url) = response
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| is_absolute_url(url))
+    {
+        return Ok(url.to_string());
+    }
+    let file = response
+        .files
+        .iter()
+        .map(|file| file.file.trim())
+        .find(|file| !file.is_empty());
+    match file {
+        Some(file) if is_absolute_url(file) => Ok(file.to_string()),
+        Some(file) => {
+            let Some(base) = base.map(str::trim).filter(|base| !base.is_empty()) else {
+                return Err(ApiError::Decode {
+                    context: "building the uploaded image's URL".into(),
+                    detail: format!(
+                        "the instance did not report its address, only the file {file:?}"
+                    ),
+                });
+            };
+            Ok(format!(
+                "{}/pictrs/image/{}",
+                base.trim_end_matches('/'),
+                file.trim_start_matches('/')
+            ))
+        }
+        None => {
+            let detail = response
+                .msg
+                .as_deref()
+                .map(str::trim)
+                .filter(|message| !message.is_empty() && !message.eq_ignore_ascii_case("ok"))
+                .unwrap_or("the instance did not return an uploaded image");
+            Err(ApiError::Lemmy(detail.to_string()))
+        }
+    }
+}
+
+fn is_absolute_url(text: &str) -> bool {
+    text.starts_with("http://") || text.starts_with("https://")
+}
+
 fn post_list_query(sort: Sort, listing: ListingType, limit: u32) -> Vec<(&'static str, String)> {
     // `type_` really is spelled with a trailing underscore in the v3 API.
     vec![
@@ -346,4 +442,54 @@ fn decode<T: DeserializeOwned>(path: &str, value: Value) -> Result<T, ApiError> 
         context: format!("decoding the response from {path}"),
         detail: e.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::types::UploadedImageFile;
+
+    fn answer(files: &[&str], url: Option<&str>, msg: Option<&str>) -> UploadImageResponse {
+        UploadImageResponse {
+            msg: msg.map(str::to_string),
+            files: files
+                .iter()
+                .map(|file| UploadedImageFile {
+                    file: (*file).to_string(),
+                    delete_token: None,
+                })
+                .collect(),
+            url: url.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn an_upload_url_answer_is_used_directly() {
+        let response = answer(&[], Some("https://cdn.example/pictrs/image/a.png"), None);
+        assert_eq!(
+            uploaded_image_url(&response, Some("https://lemmy.example")).unwrap(),
+            "https://cdn.example/pictrs/image/a.png"
+        );
+    }
+
+    #[test]
+    fn an_upload_file_name_becomes_a_pictrs_url() {
+        let response = answer(&["abc.png"], None, Some("ok"));
+        assert_eq!(
+            uploaded_image_url(&response, Some("https://lemmy.example/")).unwrap(),
+            "https://lemmy.example/pictrs/image/abc.png"
+        );
+    }
+
+    #[test]
+    fn an_upload_with_no_file_is_an_error_in_words() {
+        let response = answer(&[], None, Some("image too large"));
+        let err = uploaded_image_url(&response, Some("https://lemmy.example")).unwrap_err();
+        assert_eq!(err, ApiError::Lemmy("image too large".into()));
+
+        // `msg: "ok"` with no files says nothing useful, so the client says it.
+        let empty = answer(&[], None, Some("ok"));
+        let err = uploaded_image_url(&empty, None).unwrap_err();
+        assert!(matches!(err, ApiError::Lemmy(message) if message.contains("did not return")));
+    }
 }
