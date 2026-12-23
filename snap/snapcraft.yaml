@@ -13,7 +13,7 @@ base: core26
 # AppStream file, because snapcraft would only use it to fill fields that are
 # declared here anyway. Keep this version in step with Cargo.toml — the build
 # script refuses to run when the two disagree.
-version: "0.2.0"
+version: "0.3.0"
 title: Limonada
 summary: A native desktop client for Lemmy
 # What the AppStream metadata declares, and for the same reason: a built binary
@@ -108,7 +108,7 @@ parts:
     # default` runs the plugin in snapcraft's own environment: variables exported
     # by this script do not reach it. Measured the direct way first — with
     # CARGO_BUILD_TARGET exported here the pack succeeded and produced
-    # limonada_0.2.0_arm64.snap holding an x86-64 binary — so the target goes
+    # limonada_0.3.0_arm64.snap holding an x86-64 binary — so the target goes
     # into a cargo config in the pulled source, which cargo reads from the
     # directory it runs in however it was started. `cargo install --root` still
     # writes the binary to <root>/bin. A native build takes the `else` branch and
